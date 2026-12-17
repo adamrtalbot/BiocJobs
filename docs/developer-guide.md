@@ -218,7 +218,11 @@ options:
 
 Rules:
 
-- Every option needs either a `default` or `required: true`.
+- Every option needs a `default`, `required: true` or `required: false`.
+  With `required: false` and no `default` the option is optional: when it
+  is not supplied, no flag is passed and `jobParams()` returns `NULL` for
+  it (check with `is.null(params$name)`). Galaxy booleans cannot be unset,
+  so they are always passed.
 - Inputs, outputs, and options share **one** flag namespace; duplicate
   names across sections are validation errors.
 - `allow_chars` matters for string options holding R formulas: Galaxy's
@@ -372,7 +376,7 @@ never hand-edit them.
 ```bash
 Rscript -e 'BiocJobs::biocjobsCLI()' galaxy   . my-analysis --out wrappers/my_analysis.xml
 Rscript -e 'BiocJobs::biocjobsCLI()' tes      . my-analysis --out wrappers/my-analysis.tes.json
-Rscript -e 'BiocJobs::biocjobsCLI()' nextflow . my-analysis --out wrappers/my_analysis.nf
+Rscript -e 'BiocJobs::biocjobsCLI()' nextflow . my-analysis --out wrappers/modules/biocjobs/my-analysis
 Rscript -e 'BiocJobs::biocjobsCLI()' wdl      . my-analysis --out wrappers/my_analysis.wdl
 Rscript -e 'BiocJobs::biocjobsCLI()' htcondor . my-analysis --out wrappers/my-analysis.sub
 Rscript -e 'BiocJobs::biocjobsCLI()' kubernetes . my-analysis --out wrappers/my-analysis.k8s.yaml
@@ -403,39 +407,57 @@ bootstrap disappears.
 
 ### Nextflow
 
-A DSL2 module: one `process`, options as `val` (annotated with
-types/defaults from the spec), outputs under stable `emit:` names, resource
-directives, and a `stub:` block so pipelines can be smoke-tested with
-`-stub-run` before touching real data.
+A DSL2 module: one `process` whose file inputs (`path`) and options (`val`,
+annotated with types/defaults from the spec) travel in one wide tuple
+input, outputs under stable `emit:` names, resource directives, and a
+`stub:` block so pipelines can be smoke-tested with `-stub-run` before
+touching real data. Input files are staged under `inputs/` with their
+original names, so an output cannot overwrite one, but two file inputs
+with the same name collide. File paths reach the script escaped by
+Nextflow, which leaves `{ } * ? [` alone, so file names containing them
+are not supported; option values reach it single-quoted, so an option
+value must not contain a single quote.
 
-By default the module follows the nf-core convention: all of the job's file
-inputs travel together in one `tuple val(meta), path(...)` input led by a
-`meta` map, each output is emitted as `tuple val(meta), path(...)` so the
-map flows on to the next process, and the process `tag` is `${meta.id}`.
-Use it like any module:
+By default the module follows the nf-core convention: the input tuple is
+led by a `meta` map (`tuple val(meta), path(...), val(...)`), each output is
+emitted as `tuple val(meta), path(...)` so the map flows on to the next
+process, and the process `tag` is `${meta.id}`. Use it like any module:
 
 ```nextflow
-include { MY_ANALYSIS } from './modules/my_analysis.nf'
+include { MY_ANALYSIS } from 'biocjobs/my-analysis'
 
 workflow {
-    ch = channel.of([ [id: 'sample1'], file(params.input1) ])
-    MY_ANALYSIS(ch, 'fast', 0.05)          // options, in declared order
+    // meta, the files, then the options, in declared order
+    ch = channel.of([ [id: 'sample1'], file(params.input1), 'fast', 0.05 ])
+    MY_ANALYSIS(ch)
     MY_ANALYSIS.out.output1.view()         // [ [id:sample1], output1.tsv ]
 }
 ```
 
 Pipelines that do not use meta maps can opt out with
-`nextflowModule(job, meta = FALSE)`, which emits plain `path` inputs and
-tags with the first input file's name instead.
+`writeNextflowModule(job, dir, meta = FALSE)`, which drops `meta` from the
+tuple and the outputs and tags with the first input file's name instead.
+
+`nextflow --out DIR` (or `writeNextflowModule()`) writes the module, by
+default to `./<job>/`, in the layout `nextflow module create` produces:
+`main.nf`, a `meta.yml` that describes the module and its inputs and
+outputs, and a `README.md`. The
+module is named `biocjobs/<job name>`; its version, description and license
+come from the specification. That directory passes
+`nextflow module validate`, can be published to the Nextflow module
+registry with `nextflow module publish`, and a pipeline can then install it
+with `nextflow module install biocjobs/<job name>`.
 
 Two things to know about the generated module: process inputs are
-**positional** (Nextflow has no named process-input syntax), so the calling
-workflow must pass the file inputs and then every option, in the order they
-appear in the specification. Reordering options in a future spec version
+**positional** (Nextflow has no named process-input syntax), so each tuple
+the calling workflow passes holds the file inputs and then every option, in
+the order they appear in the specification. Reordering options in a future spec version
 changes the call signature, so bump the job `version:` when you do.  Each
 option is a required `val` with no in-module default (its spec default is
 shown in a comment); supply all of them, typically wired to `params.*` in
-your pipeline config.
+your pipeline config. Pass `null`, `[]` or `''` to leave an option declared
+`required: false` without a default unset, and `[]` to leave out a file
+input declared `required: false`.
 
 ### WDL
 
@@ -620,7 +642,8 @@ report is attached to the run.
 - [ ] Artifacts regenerated (`galaxy`, `tes`, `nextflow`, `wdl`, `htcondor`,
       `kubernetes`, `manifest`)
 - [ ] Generated Galaxy XML passes `planemo lint`, WDL passes
-      `miniwdl check`, Nextflow module passes `nextflow lint`
+      `miniwdl check`, Nextflow module passes `nextflow lint` and
+      `nextflow module validate`
 - [ ] `DESCRIPTION` has `Suggests: BiocJobs`
 - [ ] Test data is small, deterministic (fixed seed), and its generator
       script is committed
@@ -660,7 +683,7 @@ Galaxy tools declare only the container, not Bioconda package requirements.
 | `missing required input --counts` | Required input not supplied; inputs are required unless `required: false`. |
 | `unfilled template placeholder(s): --contrast_factor {{options.contrast_factor}}` | A generated TES, HTCondor or Kubernetes template ran with unfilled placeholders. |
 | `declared output(s) not produced: results` | Script exited 0 but didn't write an output. Write every declared output or fail loudly. |
-| `invalid job specification ... needs either a 'default' or 'required: true'` | Every option must be resolvable: give it a default or mark it required. |
+| `invalid job specification ... needs a 'default', 'required: true' or 'required: false'` | Every option must say what happens when it is absent: give it a default, mark it required, or mark it `required: false` to receive `NULL`. |
 | Galaxy strips `~` from my formula option | Declare `allow_chars: ["~"]` on that option and regenerate. |
 | `'name' cannot be exposed as a CLI subcommand` (note) | The name maps to an invalid R identifier (e.g. a reserved word). Rename the job if you want a CLI. |
 | Generated Galaxy test can't find files | Test file paths are relative to the package root and must exist at generation time; the generator stages them next to the XML. |
